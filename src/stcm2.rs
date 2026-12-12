@@ -11,28 +11,40 @@ pub const CODE_START_MAGIC: &[u8] = b"CODE_START_\0";
 pub const EXPORT_DATA_MAGIC: &[u8] = b"EXPORT_DATA\0";
 pub const COLLECTION_LINK_MAGIC: &[u8] = b"COLLECTION_LINK\0";
 
+/// The value used for the second and third words of a parameter when they carry nothing.
+/// (In `STCM2L` files this is `0x40000000`, i.e. "immediate 0".)
+pub fn filler_for_tag(tag: &[u8]) -> u32 {
+    if tag.starts_with(b"L") { 0x40000000 } else { 0xff000000 }
+}
+
+/// The second and third words of a parameter (`param_4` and `param_8`), if they aren't both
+/// the filler. Per neptools' doc/formats/stcm.md these are operands in their own right, e.g.
+/// `FFFFFF00..=FFFFFF0F` (read stack) or `FFFFFF20..=FFFFFF27` (read register),
+/// as in `[00000230, FFFFFF20, 40000000]` from Nil Admirari no Tenbin.
+pub type Operands = Option<[u32; 2]>;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Parameter {
     ActionRef(u32),
-    DataPointer(u32),
-    Value(u32),
-    GlobalDataPointer(u32),
-    /// A parameter whose shape isn't understood yet (e.g. `[00000230, FFFFFF20, 40000000]`
-    /// from Nil Admirari no Tenbin). Kept verbatim so that files still round-trip.
-    Raw([u32; 3])
+    DataPointer(u32, Operands),
+    Value(u32, Operands),
+    GlobalDataPointer(u32, Operands)
 }
 
 impl Parameter {
-    pub fn parse(value: [u32; 3], data_addr: u32, data_len: u32, global_data_len: u32) -> Self {
+    pub fn parse(value: [u32; 3], data_addr: u32, data_len: u32, global_data_len: u32, filler: u32) -> Self {
         const GDO: u32 = GLOBAL_DATA_OFFSET as u32;
-        match value {
-            [0xffffff41, addr, 0x40000000 | 0xff000000] => Self::ActionRef(addr),
-            [addr, 0x40000000 | 0xff000000, 0x40000000 | 0xff000000]
-                if addr >= data_addr && addr < data_addr+data_len => Self::DataPointer(addr-data_addr),
-            [addr, 0x40000000 | 0xff000000, 0x40000000 | 0xff000000]
-                if addr >= GDO && addr < GDO+global_data_len => Self::GlobalDataPointer(addr-GDO),
-            [value, 0x40000000 | 0xff000000, 0x40000000 | 0xff000000] => Self::Value(value),
-            _ => Self::Raw(value)
+        let [p0, p4, p8] = value;
+        if p0 == 0xffffff41 && matches!(p8, 0x40000000 | 0xff000000) {
+            return Self::ActionRef(p4);
+        }
+        let ops = if p4 == filler && p8 == filler { None } else { Some([p4, p8]) };
+        if p0 >= data_addr && p0 < data_addr+data_len {
+            Self::DataPointer(p0-data_addr, ops)
+        } else if (GDO..GDO+global_data_len).contains(&p0) {
+            Self::GlobalDataPointer(p0-GDO, ops)
+        } else {
+            Self::Value(p0, ops)
         }
     }
 }
@@ -90,6 +102,7 @@ pub fn from_bytes(mut file: Bytes) -> anyhow::Result<Stcm2> {
     ensure!(file.starts_with(STCM2_MAGIC));
     file.advance(STCM2_MAGIC.len());
     let tag = file.split_to(STCM2_TAG_LENGTH);
+    let filler = filler_for_tag(&tag);
     let export_addr = file.get_u32_le();
     let export_len = file.get_u32_le();
     let _unk1 = file.get_u32_le();
@@ -124,7 +137,7 @@ pub fn from_bytes(mut file: Bytes) -> anyhow::Result<Stcm2> {
         let mut params = Vec::with_capacity(nparams.try_into()?);
         for _ in 0..nparams {
             let buffer = [file.get_u32_le(), file.get_u32_le(), file.get_u32_le()];
-            params.push(Parameter::parse(buffer, addr + 16 + 12*nparams, length - 16 - 12*nparams, global_len.try_into()?));
+            params.push(Parameter::parse(buffer, addr + 16 + 12*nparams, length - 16 - 12*nparams, global_len.try_into()?, filler));
         }
 
         let ndata = length - 16 - 12*nparams;
