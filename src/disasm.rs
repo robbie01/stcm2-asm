@@ -348,7 +348,8 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                             bail!("param references non-string");
                         }
                     },
-                    Parameter::GlobalDataPointer(addr) => write!(stdout, ", [global_data+{addr}]")?
+                    Parameter::GlobalDataPointer(addr) => write!(stdout, ", [global_data+{addr}]")?,
+                    Parameter::Raw([a, b, c]) => write!(stdout, ", {{{a:X} {b:X} {c:X}}}")?
                 }
             }
 

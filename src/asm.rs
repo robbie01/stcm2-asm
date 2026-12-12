@@ -281,6 +281,14 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                     let ptr = !u32::try_from(idx)?;
                     Parameter::ActionRef(ptr)
                 }
+            } else if let Some(param) = param.strip_prefix('{') {
+                let param = param.strip_suffix('}').context("no matching brace??")?;
+                let words = param.split_ascii_whitespace()
+                    .map(|w| u32::from_str_radix(w, 16))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let words = <[u32; 3]>::try_from(words)
+                    .map_err(|w| anyhow::anyhow!("raw parameter needs exactly 3 words, got {}", w.len()))?;
+                Parameter::Raw(words)
             } else {
                 Parameter::Value(u32::from_str_radix(param, 16)?)
             }
@@ -386,6 +394,11 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                     out.put_u32_le(0xffffff41);
                     out.put_u32_le(u32::try_from(code_base + usize::try_from(ptr)?)?);
                     out.put_u32_le(filler);
+                },
+                Parameter::Raw(words) => {
+                    for w in words {
+                        out.put_u32_le(w);
+                    }
                 }
             }
         }
