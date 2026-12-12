@@ -314,9 +314,9 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
 
             for &param in params {
                 match param {
-                    Parameter::Value(v) => write!(stdout, ", {v:X}")?,
+                    Parameter::Value(v, _) => write!(stdout, ", {v:X}")?,
                     Parameter::ActionRef(addr) => write!(stdout, ", [{}]", label_to_string(stcm2.actions.get(&addr).context("bruh5")?.label(args.junk).context("bruh6")?))?,
-                    Parameter::DataPointer(addr) => {
+                    Parameter::DataPointer(addr, _) => {
                         if let Some(s) = data_pos.get(&usize::try_from(addr)?) {
                             match *s {
                                 ref s@StringType::Type0U32(n) | ref s@StringType::Type1U32(n) => {
@@ -348,7 +348,11 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                             bail!("param references non-string");
                         }
                     },
-                    Parameter::GlobalDataPointer(addr) => write!(stdout, ", [global_data+{addr}]")?
+                    Parameter::GlobalDataPointer(addr, _) => write!(stdout, ", [global_data+{addr}]")?
+                }
+
+                if let Parameter::Value(_, Some([p4, p8])) | Parameter::DataPointer(_, Some([p4, p8])) | Parameter::GlobalDataPointer(_, Some([p4, p8])) = param {
+                    write!(stdout, "{{{p4:X} {p8:X}}}")?;
                 }
             }
 

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fs::{self, File}, io::{self, BufRead, BufReader}, mem, path::PathBuf, ptr, sync::LazyLock};
 
-use anyhow::{bail, ensure, Context as _};
+use anyhow::{anyhow, bail, ensure, Context as _};
 use bimap::BiMap;
 use bstr::BStr;
 use bytes::{BufMut, Bytes};
@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use regex::{Captures, Regex};
 use base64::prelude::*;
 
-use crate::stcm2::{Action, Parameter, CODE_START_MAGIC, EXPORT_DATA_MAGIC, GLOBAL_DATA_MAGIC, GLOBAL_DATA_OFFSET, STCM2_MAGIC, STCM2_TAG_LENGTH, COLLECTION_LINK_MAGIC};
+use crate::stcm2::{filler_for_tag, Action, Parameter, CODE_START_MAGIC, EXPORT_DATA_MAGIC, GLOBAL_DATA_MAGIC, GLOBAL_DATA_OFFSET, STCM2_MAGIC, STCM2_TAG_LENGTH, COLLECTION_LINK_MAGIC};
 
 #[derive(Parser)]
 pub struct Args {
@@ -155,7 +155,11 @@ fn split(orig: &str) -> anyhow::Result<(Vec<&str>, Option<&str>)> {
                     }
                 }
             }
-            let end = end.with_context(|| format!("bad quotes: original line {orig}"))?;
+            let mut end = end.with_context(|| format!("bad quotes: original line {orig}"))?;
+            // optional operand suffix, e.g. "foo"{FFFFFF20 40000000}
+            if instr[end..].starts_with('{') {
+                end += instr[end..].find('}').with_context(|| format!("bad braces: original line {orig}"))? + 1;
+            }
             parts.push(&instr[..end]);
             let tail = &instr[end..];
             instr = tail.strip_prefix(", ").unwrap_or(tail);
@@ -190,7 +194,7 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
     let tag = Bytes::from(mem::take(&mut lines[0]).into_bytes());
     let tag = tag.slice(6..tag.len()-1);
 
-    let filler = if tag.starts_with(b"L") { 0x40000000 } else { 0xff000000 };
+    let filler = filler_for_tag(&tag);
     println!("using filler 0x{filler:08x}");
 
     ensure!(lines.get(1).is_some_and(|gd| gd.is_ascii() && gd.starts_with(".global_data ")),
@@ -250,12 +254,24 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
         let mut data = Vec::new();
         BASE64_STANDARD_NO_PAD.decode_vec(junk, &mut data)?;
 
-        let params = split[1..].iter().map(|&param| Ok(
-            if let Some(s) = param.strip_prefix('"') {
+        let params = split[1..].iter().map(|&param| {
+            // optional operand suffix: {param_4 param_8}
+            let (param, ops) = match param.strip_suffix('}').and_then(|p| p.rsplit_once('{')) {
+                Some((base, ops)) => {
+                    let words = ops.split_ascii_whitespace()
+                        .map(|w| u32::from_str_radix(w, 16))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let words = <[u32; 2]>::try_from(words)
+                        .map_err(|w| anyhow!("operand suffix needs exactly 2 words, got {}: {param}", w.len()))?;
+                    (base, Some(words))
+                },
+                None => (param, None)
+            };
+            Ok(if let Some(s) = param.strip_prefix('"') {
                 let s = s.strip_suffix('"').with_context(|| format!("no ending quote for {instr}"))?;
                 let ptr = u32::try_from(data.len())?;
                 encode_string(args.encoding.get(), s, &mut data)?;
-                Parameter::DataPointer(ptr)
+                Parameter::DataPointer(ptr, ops)
             } else if let Some(lit) = param.strip_prefix(['=', '@']) {
                 let (type_, lit) = if let Some(lit) = lit.strip_prefix('=') {
                     (1, lit)
@@ -269,12 +285,13 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                 };
                 let ptr = u32::try_from(data.len())?;
                 encode_bytestring(type_, &lit.to_le_bytes(), &mut data)?;
-                Parameter::DataPointer(ptr)
+                Parameter::DataPointer(ptr, ops)
             } else if let Some(param) = param.strip_prefix('[') {
                 let param = param.strip_suffix(']').context("no matching bracket??")?;
                 if let Some(ptr) = param.strip_prefix("global_data+") {
-                    Parameter::GlobalDataPointer(ptr.parse()?)
+                    Parameter::GlobalDataPointer(ptr.parse()?, ops)
                 } else {
+                    ensure!(ops.is_none(), "action references can't have an operand suffix: {param}");
                     let ent = pending_references.entry(decode_label(param));
                     let idx = ent.index();
                     ent.or_default();
@@ -282,9 +299,9 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
                     Parameter::ActionRef(ptr)
                 }
             } else {
-                Parameter::Value(u32::from_str_radix(param, 16)?)
-            }
-        )).collect::<anyhow::Result<Vec<Parameter>>>()?;
+                Parameter::Value(u32::from_str_radix(param, 16)?, ops)
+            })
+        }).collect::<anyhow::Result<Vec<Parameter>>>()?;
 
         actions.push(Action {
             export: label.map(|s| Bytes::from(s.into_owned())),
@@ -366,28 +383,16 @@ pub fn main(args: Args, mnemonics: BiMap<&str, u32>) -> anyhow::Result<()> {
 
         let data_base = out.len() + 12 * act.params.len();
         for param in act.params {
-            match param {
-                Parameter::Value(val) => {
-                    out.put_u32_le(val);
-                    out.put_u32_le(filler);
-                    out.put_u32_le(filler);
-                },
-                Parameter::GlobalDataPointer(ptr) => {
-                    out.put_u32_le(u32::try_from(GLOBAL_DATA_OFFSET)? + ptr);
-                    out.put_u32_le(filler);
-                    out.put_u32_le(filler);
-                },
-                Parameter::DataPointer(ptr) => {
-                    out.put_u32_le(u32::try_from(data_base + usize::try_from(ptr)?)?);
-                    out.put_u32_le(filler);
-                    out.put_u32_le(filler);
-                },
-                Parameter::ActionRef(ptr) => {
-                    out.put_u32_le(0xffffff41);
-                    out.put_u32_le(u32::try_from(code_base + usize::try_from(ptr)?)?);
-                    out.put_u32_le(filler);
-                }
-            }
+            let (p0, ops) = match param {
+                Parameter::Value(val, ops) => (val, ops),
+                Parameter::GlobalDataPointer(ptr, ops) => (u32::try_from(GLOBAL_DATA_OFFSET)? + ptr, ops),
+                Parameter::DataPointer(ptr, ops) => (u32::try_from(data_base + usize::try_from(ptr)?)?, ops),
+                Parameter::ActionRef(ptr) => (0xffffff41, Some([u32::try_from(code_base + usize::try_from(ptr)?)?, filler]))
+            };
+            let [p4, p8] = ops.unwrap_or([filler, filler]);
+            out.put_u32_le(p0);
+            out.put_u32_le(p4);
+            out.put_u32_le(p8);
         }
 
         out.put_slice(&act.data);
